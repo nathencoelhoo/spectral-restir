@@ -95,6 +95,18 @@ jobs:
           ./build/sr_render 5 256 192 4096 build/pathtrace.spv lt5.ppm lt5.pfm 1300000 0 0 8
           ./build/sr_compare ref.pfm lt5.pfm 0.02
           python3 scripts/region_bias.py ref.pfm ref2.pfm lt5.pfm "light tracing, full image"
+      - name: Furnace test with wavelength splitting (must print PASS)
+        if: always()
+        run: ./build/sr_render 0 64 64 64 build/pathtrace.spv furnace_split.ppm - 0 0 4
+      - name: Wavelength splitting bias test (mode 1 + split)
+        if: always()
+        run: |
+          ./build/sr_render 1 256 192 4096 build/pathtrace.spv split.ppm split.pfm 1400000 0 4
+          ./build/sr_compare ref.pfm split.pfm 0.02
+          python3 scripts/region_bias.py ref.pfm ref2.pfm split.pfm "wavelength splitting"
+      - name: Wavelength splitting efficiency
+        if: always()
+        run: python3 scripts/split_efficiency.py
       - name: Convergence sweep (RMSE should fall like 1/sqrt(N))
         run: python3 scripts/convergence.py
       - name: Convert images to PNG
@@ -119,7 +131,7 @@ jobs:
               png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) \
                     + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b'')
               open(dst, 'wb').write(png)
-          for n in ('furnace', 'prism', 'ref', 'bruteforce', 'restir', 'lt5'):
+          for n in ('furnace', 'prism', 'ref', 'bruteforce', 'restir', 'lt5', 'split'):
               if os.path.exists(n + '.ppm'):
                   ppm_to_png(n + '.ppm', n + '.png')
           PY
@@ -135,4 +147,5 @@ jobs:
             bruteforce.png
             restir.png
             lt5.png
+            split.png
           if-no-files-found: ignore
