@@ -47,6 +47,8 @@ Modes: 0 furnace, 1 prism with NEE+MIS, 2 prism brute-force (unbiased reference 
 4 caustic channel only (measurement mode: no base estimator),
 5 prism with the caustic channel estimated by LIGHT TRACING (extra arg after reuse: photons per pixel per frame),
 6 light-traced caustic channel only (measurement mode).
+In modes 0, 1, 3 and 5, setting bit 4 of the reuse argument (value 4) turns on WAVELENGTH SPLITTING: at the first glass
+vertex each of the four stratified wavelengths continues as its own path instead of dropping to the hero alone.
 `.pfm` files are linear sRGB; `.ppm` files are tone-mapped (ACES fit) for viewing.
 Always render the reference with a different frame offset than the test, or they share samples.
 
@@ -69,6 +71,7 @@ scripts/convergence.py    spp sweep + 1/sqrt(N) slope check (used by CI)
 scripts/region_bias.py    per-region (prism / floor) bias z-test; REGION_TILE=16 for correlated (reuse) noise
 scripts/restir_efficiency.py  caustic-channel noise at equal path evaluations: baseline vs temporal vs temporal+spatial
 scripts/lt_efficiency.py  light tracing vs candidates at equal sample counts and wall time
+scripts/split_efficiency.py  wavelength splitting vs hero-only after glass, per region
 shaders/pathtrace.comp    spectral path tracer (ray queries, hero wavelengths, dispersion)
 tests/transport_test.cpp  CPU mirror of the transport + glass furnace test
 tests/nee_test.cpp        NEE / BSDF / MIS estimators vs brute-force integration
