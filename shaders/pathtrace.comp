@@ -9,6 +9,10 @@
 //        4 = caustic channel only (measurement: no base estimator, so reuse noise can be read cleanly),
 //        5 = mode 1 with the caustic channel estimated by LIGHT TRACING instead of ReSTIR,
 //        6 = light-traced caustic channel only (measurement).
+// pc.reuse bit 2 (value 4), modes 0/1/3/5: WAVELENGTH SPLITTING. At the first glass vertex the four stratified
+// wavelengths stop sharing the path: each continues as its own single-wavelength path (own Fresnel choices),
+// and the four results are combined with the stratified weights. Without it the three companions are dropped
+// at the first glass vertex and only the hero wavelength continues (legacy behaviour, unchanged).
 //
 // Caustic channel (mode 3). For a pixel whose primary hit x is the diffuse floor, the light is split exactly:
 //   base estimate  = everything except paths  x -> 1..CAUSTIC_MAX_GLASS glass vertices -> light
@@ -394,6 +398,103 @@ void reusePass(uvec2 px) {
   caustic[cur + idx] = o;
 }
 
+// ---- Base path tracer state and loop -------------------------------------------------------------------------
+struct PathState {
+  vec3 o, d;
+  vec4 thr, L;                 // per-wavelength throughput and radiance
+  int depth, glassCount, lane; // lane: -1 = the four wavelengths share the path, 0..3 = one wavelength only
+  float prevBsdfPdf;           // solid-angle pdf of the last diffuse bounce
+  bool prevSpecular;           // camera ray / glass: no MIS (NEE cannot generate these paths)
+  bool chainFromPrimary;       // path since the primary diffuse vertex has only glass vertices
+  bool heroOnly;               // legacy: set once a dispersive surface is hit and splitting is off
+};
+
+// Advances the path from s.depth. Returns true, without consuming anything, if splitting is requested and the
+// shared path (lane < 0) reaches its first glass vertex; the caller then runs one copy per wavelength from s.depth.
+bool advancePath(inout PathState s, inout uint seed, vec4 lambda, bool excludeCaustic, bool useNEE, bool split) {
+  for (int depth = s.depth; depth < MAX_DEPTH; ++depth) {
+    Hit h = traceRay(s.o, s.d, 1e30);
+    if (!h.hit) {
+      if (pc.mode == 0u) s.L += s.thr;   // furnace: environment radiance = 1 (flat spectrum)
+      break;
+    }
+    uint m = primMat[h.prim];
+    bool front = dot(s.d, h.n) < 0.0;
+    vec3 nf = front ? h.n : -h.n;
+    vec3 p = s.o + s.d * h.t;
+
+    if (m == MAT_EMISSIVE) {
+      // Skip exactly the events evalCaustic() counts; the caustic channel adds them back.
+      bool inCausticChannel = excludeCaustic && s.chainFromPrimary && s.prevSpecular && s.glassCount >= 1 && s.glassCount <= CAUSTIC_MAX_GLASS;
+      if (front && !inCausticChannel) {
+        float w = 1.0;
+        if (useNEE && !s.prevSpecular) {   // BSDF strategy of the diffuse-vertex MIS pair
+          float cosL = max(-dot(s.d, h.n), 1e-6);
+          float pl = (h.t * h.t) / (cosL * LIGHT_AREA);   // light-sampling pdf, solid angle
+          w = (s.prevBsdfPdf * s.prevBsdfPdf) / (s.prevBsdfPdf * s.prevBsdfPdf + pl * pl);
+        }
+        s.L += s.thr * lightRadiance(lambda) * w;
+      }
+      break;
+    } else if (m == MAT_DIFFUSE) {
+      vec3 p0 = p + nf * EPS;
+      if (useNEE) {              // NEE: uniformly sample the area light
+        float u1 = rnd(seed), u2 = rnd(seed);
+        vec3 lp = LIGHT_MIN + vec3(u1 * LIGHT_SIZE.x, 0.0, u2 * LIGHT_SIZE.z);
+        vec3 wi = lp - p0;
+        float dist2 = dot(wi, wi);
+        float dist = sqrt(dist2);
+        wi /= dist;
+        float cosS = dot(nf, wi);
+        float cosL = wi.y;       // light normal is (0,-1,0)
+        if (cosS > 0.0 && cosL > 0.0 && !occluded(p0, wi, dist - 0.01)) {
+          float pl = dist2 / (cosL * LIGHT_AREA);   // solid-angle pdf
+          float pb = cosS / PI;                     // BSDF pdf for the same direction
+          float w = (pl * pl) / (pl * pl + pb * pb);
+          s.L += s.thr * lightRadiance(lambda) * ((DIFFUSE_ALBEDO / PI) * cosS / pl * w);
+        }
+      }
+      s.thr *= DIFFUSE_ALBEDO;
+      float v1 = rnd(seed), v2 = rnd(seed);
+      s.d = cosineSample(nf, v1, v2);
+      s.prevBsdfPdf = max(dot(s.d, nf), 1e-6) / PI;
+      s.prevSpecular = false;
+      s.chainFromPrimary = (depth == 0) && excludeCaustic;   // a later diffuse vertex starts a new, unhandled chain
+      s.glassCount = 0;
+      s.o = p0;
+    } else {
+      // Dispersive dielectric: the wavelengths would diverge here.
+      if (s.lane < 0) {
+        if (split) { s.depth = depth; return true; }   // the caller continues one path per wavelength
+        s.lane = 0;                                    // legacy: continue with the hero wavelength only
+        s.heroOnly = true;
+      }
+      s.prevSpecular = true;
+      ++s.glassCount;
+      float nG  = sellmeierIor(GLASS_BK7, lambda[s.lane]);
+      float eta = front ? nG : 1.0 / nG;
+      float cosI = dot(-s.d, nf);
+      float F = fresnelDielectric(cosI, eta);
+      if (rnd(seed) < F) {
+        s.d = reflect(s.d, nf);
+        s.o = p + nf * EPS;
+      } else {
+        s.d = normalize(refract(s.d, nf, 1.0 / eta));
+        s.thr /= (eta * eta);          // radiance scaling (camera-side transport)
+        s.o = p - nf * EPS;
+      }
+    }
+
+    if (depth >= 3) {                // Russian roulette
+      float tmax = (s.lane >= 0) ? s.thr[s.lane] : max(max(s.thr.x, s.thr.y), max(s.thr.z, s.thr.w));
+      float q = clamp(tmax, 0.05, 0.95);
+      if (rnd(seed) >= q) break;
+      s.thr /= q;
+    }
+  }
+  return false;
+}
+
 void main() {
   uvec2 px = gl_GlobalInvocationID.xy;
   if (px.x >= pc.width || px.y >= pc.height) return;
@@ -430,101 +531,33 @@ void main() {
   vec3 d = cameraDir(px, jx, jy);
   vec3 o = eyePos();
 
-  vec4 thr = vec4(1.0);   // per-wavelength path throughput
-  vec4 L = vec4(0.0);     // per-wavelength radiance
-  bool heroOnly = false;  // set once a dispersive surface is hit
-
   bool  useNEE = (pc.mode == 1u || pc.mode == 3u || pc.mode == 5u);
-  // Caustic channel bookkeeping (mode 3): only pixels whose primary hit is the diffuse floor.
+  // Caustic channel bookkeeping (modes 3, 5): only pixels whose primary hit is the diffuse floor.
   bool  excludeCaustic = (pc.mode == 3u || pc.mode == 5u) && (gpos[cur + idx].w > 0.5);
-  bool  chainFromPrimary = false;   // path since the primary diffuse vertex has only glass vertices
-  int   glassCount = 0;             // glass interactions in that chain
-  bool  prevSpecular = true;   // camera ray / glass: no MIS (NEE cannot generate these paths)
-  float prevBsdfPdf = 0.0;     // solid-angle pdf of the last diffuse bounce
+  bool  split = (pc.reuse & 4u) != 0u;     // wavelength splitting at the first glass vertex
 
-  for (int depth = 0; depth < MAX_DEPTH; ++depth) {
-    Hit h = traceRay(o, d, 1e30);
-    if (!h.hit) {
-      if (pc.mode == 0u) L += thr;   // furnace: environment radiance = 1 (flat spectrum)
-      break;
-    }
-    uint m = primMat[h.prim];
-    bool front = dot(d, h.n) < 0.0;
-    vec3 nf = front ? h.n : -h.n;
-    vec3 p = o + d * h.t;
-
-    if (m == MAT_EMISSIVE) {
-      // Skip exactly the events evalCaustic() counts; the caustic channel adds them back.
-      bool inCausticChannel = excludeCaustic && chainFromPrimary && prevSpecular && glassCount >= 1 && glassCount <= CAUSTIC_MAX_GLASS;
-      if (front && !inCausticChannel) {
-        float w = 1.0;
-        if (useNEE && !prevSpecular) {   // BSDF strategy of the diffuse-vertex MIS pair
-          float cosL = max(-dot(d, h.n), 1e-6);
-          float pl = (h.t * h.t) / (cosL * LIGHT_AREA);   // light-sampling pdf, solid angle
-          w = (prevBsdfPdf * prevBsdfPdf) / (prevBsdfPdf * prevBsdfPdf + pl * pl);
-        }
-        L += thr * lightRadiance(lambda) * w;
-      }
-      break;
-    } else if (m == MAT_DIFFUSE) {
-      vec3 p0 = p + nf * EPS;
-      if (useNEE) {              // NEE: uniformly sample the area light
-        float u1 = rnd(seed), u2 = rnd(seed);
-        vec3 lp = LIGHT_MIN + vec3(u1 * LIGHT_SIZE.x, 0.0, u2 * LIGHT_SIZE.z);
-        vec3 wi = lp - p0;
-        float dist2 = dot(wi, wi);
-        float dist = sqrt(dist2);
-        wi /= dist;
-        float cosS = dot(nf, wi);
-        float cosL = wi.y;       // light normal is (0,-1,0)
-        if (cosS > 0.0 && cosL > 0.0 && !occluded(p0, wi, dist - 0.01)) {
-          float pl = dist2 / (cosL * LIGHT_AREA);   // solid-angle pdf
-          float pb = cosS / PI;                     // BSDF pdf for the same direction
-          float w = (pl * pl) / (pl * pl + pb * pb);
-          L += thr * lightRadiance(lambda) * ((DIFFUSE_ALBEDO / PI) * cosS / pl * w);
-        }
-      }
-      thr *= DIFFUSE_ALBEDO;
-      float v1 = rnd(seed), v2 = rnd(seed);
-      d = cosineSample(nf, v1, v2);
-      prevBsdfPdf = max(dot(d, nf), 1e-6) / PI;
-      prevSpecular = false;
-      chainFromPrimary = (depth == 0) && excludeCaustic;   // a later diffuse vertex starts a new, unhandled chain
-      glassCount = 0;
-      o = p0;
-    } else {
-      // Dispersive dielectric: companions would diverge, so continue with hero only.
-      heroOnly = true;
-      prevSpecular = true;
-      ++glassCount;
-      float nG  = sellmeierIor(GLASS_BK7, lambda.x);
-      float eta = front ? nG : 1.0 / nG;
-      float cosI = dot(-d, nf);
-      float F = fresnelDielectric(cosI, eta);
-      if (rnd(seed) < F) {
-        d = reflect(d, nf);
-        o = p + nf * EPS;
-      } else {
-        d = normalize(refract(d, nf, 1.0 / eta));
-        thr /= (eta * eta);          // radiance scaling (camera-side transport)
-        o = p - nf * EPS;
-      }
-    }
-
-    if (depth >= 3) {                // Russian roulette
-      float tmax = heroOnly ? thr.x : max(max(thr.x, thr.y), max(thr.z, thr.w));
-      float q = clamp(tmax, 0.05, 0.95);
-      if (rnd(seed) >= q) break;
-      thr /= q;
+  PathState s;
+  s.o = o; s.d = d;
+  s.thr = vec4(1.0); s.L = vec4(0.0);
+  s.depth = 0; s.glassCount = 0; s.lane = -1;
+  s.prevBsdfPdf = 0.0; s.prevSpecular = true; s.chainFromPrimary = false; s.heroOnly = false;
+  bool needSplit = advancePath(s, seed, lambda, excludeCaustic, useNEE, split);
+  vec4 Lw = s.L;                           // per-wavelength radiance
+  if (needSplit) {
+    for (int i = 0; i < NUM_LAMBDA; ++i) {
+      PathState si = s;
+      si.lane = i;
+      advancePath(si, seed, lambda, excludeCaustic, useNEE, false);
+      Lw[i] = si.L[i];
     }
   }
 
   vec3 xyz = vec3(0.0);
-  if (heroOnly) {
-    xyz = L.x * heroOnlyWeight(lambdaPdf) * xyzBar(lambda.x);
+  if (s.heroOnly) {
+    xyz = Lw.x * heroOnlyWeight(lambdaPdf) * xyzBar(lambda.x);
   } else {
     vec4 w = stratifiedWeights(lambdaPdf);
-    for (int i = 0; i < NUM_LAMBDA; ++i) xyz += w[i] * L[i] * xyzBar(lambda[i]);
+    for (int i = 0; i < NUM_LAMBDA; ++i) xyz += w[i] * Lw[i] * xyzBar(lambda[i]);
   }
   if (pc.mode == 3u && excludeCaustic) {   // add the caustic channel: f(y) * W from this pixel's reservoir
     CausticReservoir r = caustic[cur + idx];
