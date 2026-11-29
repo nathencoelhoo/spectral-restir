@@ -288,3 +288,26 @@ Compiled and ran on the first build. MSE ratio vs 8 candidates (mode 4), below 1
 - Open: lengthen the CI references (c_ref and c_ref2) to tighten the bias test; inspect lt5.png for splat
   artifacts; floor seen through the prism and chains that start at a later bounce are still handled by the
   base estimator.
+
+
+## Wavelength splitting in the base path tracer (written, awaiting CI)
+
+Problem: after the first glass vertex the base tracer drops the three companion wavelengths and continues
+with the hero alone, so pixels that see through the prism carry single-wavelength (rainbow) noise.
+
+Change: the path loop moved into `advancePath()`. With the split flag (pc.reuse bit 4), the shared path stops,
+without consuming any state or random numbers, when it reaches its first glass vertex; `main` then continues
+four copies, one per wavelength, each with its own Fresnel choices and RNG draws, and combines the four radiances
+with the stratified weights (1/4)/p(lambda_i). Each lane's estimate is unbiased for its own wavelength and the
+stratified rotation keeps each wavelength's marginal pdf equal to p, so the average is unbiased. Contributions
+gathered before the glass vertex (NEE at earlier diffuse vertices) are shared by all four lanes.
+
+Cost: about 4x the path work after the first glass vertex, but only on paths that reach glass.
+
+Regression guard: with the flag off the code path is unchanged (same random draws in the same order), so every
+existing CI number must be identical to the previous run (convergence table, region tables). CI also checks:
+furnace test with splitting (must print PASS), a bias test of mode 1 + split against the NEE+MIS references,
+and per-region noise at equal frames and equal time (scripts/split_efficiency.py).
+
+My expectation, not a result: lower colour noise on refracted pixels. At equal time the gain could be small
+because of the extra work; CI will say.
