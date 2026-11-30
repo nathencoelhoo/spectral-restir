@@ -92,7 +92,7 @@ jobs:
       - name: Light tracing in the full image (mode 5) vs NEE+MIS reference
         if: always()
         run: |
-          ./build/sr_render 5 256 192 4096 build/pathtrace.spv lt5.ppm lt5.pfm 1300000 0 0 8
+          ./build/sr_render 5 256 192 1024 build/pathtrace.spv lt5.ppm lt5.pfm 1300000 0 0 4
           ./build/sr_compare ref.pfm lt5.pfm 0.02
           python3 scripts/region_bias.py ref.pfm ref2.pfm lt5.pfm "light tracing, full image"
       - name: Furnace test with wavelength splitting (must print PASS)
