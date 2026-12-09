@@ -107,6 +107,26 @@ jobs:
       - name: Wavelength splitting efficiency
         if: always()
         run: python3 scripts/split_efficiency.py
+              - name: Gem furnace test (diamond, must print PASS)
+        if: always()
+        run: ./build/sr_render 0 64 64 128 build/pathtrace.spv furnace_gem.ppm - 0 0 0 0 1
+      - name: Gem references (NEE+MIS, 160x120, 2048 frames x2)
+        if: always()
+        run: |
+          ./build/sr_render 1 160 120 2048 build/pathtrace.spv gem_ref.ppm gem_ref.pfm 2000000 0 0 0 1
+          ./build/sr_render 1 160 120 2048 build/pathtrace.spv gem_ref2.ppm gem_ref2.pfm 2100000 0 0 0 1
+      - name: Gem bias tests (light tracing, splitting, both)
+        if: always()
+        run: |
+          ./build/sr_render 5 160 120 1024 build/pathtrace.spv gem_lt.ppm gem_lt.pfm 2200000 0 0 2 1
+          REGION_SCENE=1 python3 scripts/region_bias.py gem_ref.pfm gem_ref2.pfm gem_lt.pfm "gem: light tracing"
+          ./build/sr_render 1 160 120 1024 build/pathtrace.spv gem_split.ppm gem_split.pfm 2300000 0 4 0 1
+          REGION_SCENE=1 python3 scripts/region_bias.py gem_ref.pfm gem_ref2.pfm gem_split.pfm "gem: wavelength splitting"
+          ./build/sr_render 5 160 120 1024 build/pathtrace.spv gem_both.ppm gem_both.pfm 2400000 0 4 2 1
+          REGION_SCENE=1 python3 scripts/region_bias.py gem_ref.pfm gem_ref2.pfm gem_both.pfm "gem: light tracing + splitting"
+      - name: Gem efficiency at equal frames and equal time
+        if: always()
+        run: PHOTONS=2 python3 scripts/scene_efficiency.py 1 160 120 gem_ref.pfm 64,256
       - name: Convergence sweep (RMSE should fall like 1/sqrt(N))
         run: python3 scripts/convergence.py
       - name: Convert images to PNG
