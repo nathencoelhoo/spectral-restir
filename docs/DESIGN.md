@@ -1,5 +1,10 @@
 # Design notes
 
+> **Reading guide.** This is a chronological lab notebook. Early sections contain predictions and claims that
+> later measurements superseded (they are marked "SUPERSEDED" or corrected in place). For current conclusions
+> read the README; for the evidence behind them read the sections from "Part 2 results" onward.
+
+
 ## Core idea
 Treat wavelength as an extra dimension of path space: a path is
 `x = (lambda_0..3, u_1..u_n)`. ReSTIR resamples whole paths, so reservoirs carry
@@ -311,3 +316,71 @@ and per-region noise at equal frames and equal time (scripts/split_efficiency.py
 
 My expectation, not a result: lower colour noise on refracted pixels. At equal time the gain could be small
 because of the extra work; CI will say.
+
+
+### Wavelength splitting: CI results (run #63, lavapipe, mode 1, 256x192)
+
+Compiled and ran on the first build. Regression guard passed: every older table that could be read was identical to
+run #53 (the legacy path is unchanged when the flag is off). Furnace test with splitting passed.
+
+- Bias vs the NEE+MIS references (4096 frames, per-pixel z): prism +0.026% (z 0.42), near floor +0.001% (z 0.11),
+  far floor +0.014% (z 1.32).
+- Noise, RGB RMSE vs the 8192-frame reference. MSE ratio split/legacy at equal frames, time ratio, equal-time ratio:
+
+| frames | region | MSE ratio | time ratio | equal-time ratio |
+|---|---|---|---|---|
+| 64 | prism | 0.214 | 2.13 | 0.456 |
+| 64 | near floor | 0.246 | 2.13 | 0.524 |
+| 64 | far floor | 0.299 | 2.13 | 0.637 |
+| 256 | prism | 0.240 | 2.41 | 0.578 |
+| 256 | near floor | 0.268 | 2.41 | 0.645 |
+| 256 | far floor | 0.444 | 2.41 | 1.069 |
+| 1024 | prism | 0.319 | 2.47 | 0.787 |
+| 1024 | near floor | 0.345 | 2.47 | 0.852 |
+| 1024 | far floor | 0.495 | 2.47 | 1.222 |
+
+- Reading: splitting lowers MSE 3x to 5x at equal frames at a cost of 2.1x to 2.5x in time, a win of roughly 1.3x
+  to 2.2x at equal time in the prism and near-floor regions, break-even to slightly negative on the far floor.
+- The ratios rise with frame count because the reference's own noise pulls them toward 1. Correcting for that
+  with a scaling assumption (my estimate, not measured) leaves the prism ratio near 0.22 and the near floor near
+  0.26 at 1024 frames, with the far floor near 0.43.
+- Wall times come from a shared software-Vulkan runner (about 1.7x slower in this run than in run #53); the time
+  ratios compare two renders from the same run.
+
+
+## Second object: a diamond brilliant (scene 1)
+
+**Why a diamond.** Flat facets fit the renderer's flat-normal intersection code (a glass sphere would need smooth
+interpolated normals), and diamond's dispersion is about 3x BK7's (n = 2.445, 2.423, 2.411 at 450, 550, 650 nm
+against 1.5 for BK7 with a 0.011 spread, versus 0.035 here), so the spectral machinery is exercised harder.
+
+**Geometry.** A simplified round brilliant: an octagonal table (radius 0.51), 8 bezel and 8 star crown facets
+(crown height 0.29), a girdle ring of radius 0.9, and 8 pavilion facets to a culet (depth 0.77); 30 triangles,
+convex to 4e-17 (checked numerically). Table down, culet up, 0.05 above the floor. Diamond uses Peter's
+Sellmeier fit (n(589.3 nm) = 2.4173, literature 2.417).
+
+**The physics that changes the design (CPU probe, 200k to 400k random rays).** Diamond's critical angle is 24
+degrees, so light is trapped: a ray that enters needs a mean of 6.8 glass interactions (BK7 gem of the same shape:
+3.3). Share of entering rays needing more than 8 / 16 / 24 / 32 / 48 / 64 / 128 interactions: 18.3% / 10.1% / 6.0%
+/ 3.8% / 1.5% / 0.6% / 0.0%. The tail barely depends on the cut (pavilion depths 0.5 to 0.77 gave 3.2% to 3.8% beyond
+32), it is a property of the index. Consequences, all scene-dependent in the shader (scene 0 is unchanged):
+- path depth limit 128 instead of 32 (32 would silently lose about 3.8% of the light that enters, and fail a
+  furnace test for a reason that is physics, not a bug);
+- caustic-channel cap 48 instead of 8 (8 would leave 18% of gem paths to the noisy base estimator);
+- light-tracing aiming sphere centred (0, 0.2488, 0), radius 0.92 (exact 0.9046).
+
+**CPU toy (experiments/gem_toy.cpp, 80x60, caustic channel only).** The generalized toy reproduces the prism numbers
+(path tracing 0.004329, light tracing 0.004338). On the gem, light tracing (1024 frames) vs two path-tracing
+references (4096 frames each), tile z-test: gem region +0.463% (z 1.07), near floor -0.427% (z -1.04), far floor
++0.343% (z 0.27); path tracing itself deviates by -0.63%, +0.35%, +1.50%, so no bias is detected at roughly 0.5%
+to 1.5% resolution. At equal sample count (8 per pixel per frame, 128 frames), RMSE vs reference: cosine path tracing
+0.007598 (1.3 s), aimed path tracing 0.005514 (3.9 s), light tracing 0.001451 (12.7 s). Light tracing's MSE is about
+27x lower (a lower bound; it sits near the reference's own noise floor of about 0.0013); photons cost about 9.8x a
+candidate on the gem (long internal chains), so at equal time the advantage is at least about 2.8x. Aimed path
+tracing wins 1.9x at equal count but loses at equal time (3x the cost).
+
+**GPU status: written, awaiting CI.** New argument `scene` (0 prism, 1 diamond) after `photons`; scene-dependent IOR,
+depth limit, caustic cap and aiming sphere; the host builds the gem mesh. With scene 0 the code path is unchanged,
+so every existing CI number must stay identical. New CI steps: a gem furnace test (must print PASS), NEE+MIS
+references for the gem, bias tests of light tracing, wavelength splitting and both (REGION_SCENE=1 selects the gem's
+region masks), and scripts/scene_efficiency.py (all four configurations at equal frames and equal time).
