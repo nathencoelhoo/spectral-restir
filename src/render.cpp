@@ -1,7 +1,8 @@
 // sr_render: headless Vulkan ray-query renderer (milestone 1).
 // Usage: sr_render <mode 0=furnace|1=prism+NEE|2=prism brute-force|3=prism+NEE with ReSTIR caustic channel|4=caustic channel only|
 //                  5=prism+NEE with light-traced caustic channel|6=light-traced caustic channel only>
-//                  <width> <height> <frames> <pathtrace.spv> <out.ppm> [raw.pfm|-] [frameOffset] [candidates] [reuse] [photons]
+//                  <width> <height> <frames> <pathtrace.spv> <out.ppm> [raw.pfm|-] [frameOffset] [candidates] [reuse] [photons] [scene]
+// scene: 0 = BK7 prism (default), 1 = diamond brilliant
 // reuse: bit 0 = temporal, bit 1 = spatial (modes 3/4)
 // raw.pfm holds linear-sRGB means (no tone map) for error measurement; frameOffset shifts the
 // RNG seeds so independent renders (e.g. reference vs test) never share samples.
@@ -47,8 +48,29 @@ struct Mesh {
   }
 };
 
-static Mesh buildScene(int mode) {
+static Mesh buildScene(int mode, int scene) {
   Mesh m;
+  if (scene == 1) {   // diamond brilliant (simplified, octagonal, table down / culet up, 0.05 above the floor): 30 triangles
+    const float rg = 0.9f, rt = 0.51f, hc = 0.29f, hp = 0.77f, gap = 0.05f, pi = 3.14159265358979f;
+    uint32_t T[8], G[8];
+    for (int k = 0; k < 8; ++k) {
+      float a = pi / 4 * k, b = a + pi / 8;
+      T[k] = m.vert({rt * std::cos(a), gap, rt * std::sin(a)}); G[k] = m.vert({rg * std::cos(b), gap + hc, rg * std::sin(b)});
+    }
+    uint32_t C = m.vert({0, gap + hc + hp, 0});
+    V3 cen{0, (gap + gap + hc + hp) / 2, 0};
+    auto body = [&](uint32_t a, uint32_t b, uint32_t d) {
+      V3 g = m.at(a) + m.at(b) + m.at(d); g = {g.x / 3, g.y / 3, g.z / 3};
+      m.tri(a, b, d, g - cen, MAT_GLASS);
+    };
+    for (int k = 1; k <= 6; ++k) body(T[0], T[k], T[k + 1]);                                 // table
+    for (int k = 0; k < 8; ++k) { int k1 = (k + 1) % 8; body(T[k], T[k1], G[k]); body(G[k], G[k1], T[k1]); body(G[k], G[k1], C); }  // crown bezel, star, pavilion
+    if (mode >= 1) {
+      m.quad({-6, 0, -6}, {6, 0, -6}, {6, 0, 6}, {-6, 0, 6}, {0, 1, 0}, MAT_DIFFUSE);                                         // floor
+      m.quad({-1.5f, 4, -1.5f}, {1.5f, 4, -1.5f}, {1.5f, 4, 1.5f}, {-1.5f, 4, 1.5f}, {0, -1, 0}, MAT_EMISSIVE);               // light
+    }
+    return m;
+  }
   // Equilateral glass prism (side 2, length 2), outward-oriented via body centroid.
   const float s3 = std::sqrt(3.f);
   uint32_t v[6] = {m.vert({-1, 0, -1}), m.vert({1, 0, -1}), m.vert({0, s3, -1}),
@@ -137,7 +159,7 @@ static double yBar(double l) {
   return 0.821 * lobe(l, 568.8, 46.9, 40.5) + 0.286 * lobe(l, 530.9, 16.3, 31.1);
 }
 
-struct PC { uint32_t width, height, frame, mode, passId, cands, reuse, photons; };   // 32 bytes, matches the shader
+struct PC { uint32_t width, height, frame, mode, passId, cands, reuse, photons, scene; };   // 36 bytes, matches the shader   // 32 bytes, matches the shader
 
 int main(int argc, char** argv) {
   int mode = argc > 1 ? std::atoi(argv[1]) : 0;
@@ -149,6 +171,7 @@ int main(int argc, char** argv) {
   uint32_t cands = argc > 9 ? uint32_t(std::strtoul(argv[9], nullptr, 10)) : 4;   // ReSTIR candidates per pixel per frame
   uint32_t reuse = argc > 10 ? uint32_t(std::strtoul(argv[10], nullptr, 10)) : 0;  // reuse bits
   uint32_t photons = argc > 11 ? uint32_t(std::strtoul(argv[11], nullptr, 10)) : 4; // photons per pixel per frame (modes 5, 6)
+  uint32_t scene = argc > 12 ? uint32_t(std::strtoul(argv[12], nullptr, 10)) : 0;   // 0 = BK7 prism, 1 = diamond brilliant
 
   // Instance + device
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_3;
@@ -198,7 +221,7 @@ int main(int argc, char** argv) {
   pASAddr = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(gDev, "vkGetAccelerationStructureDeviceAddressKHR");
 
   // Scene buffers
-  Mesh mesh = buildScene(mode);
+  Mesh mesh = buildScene(mode, int(scene));
   const VkBufferUsageFlags asInput = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   Buf vbuf = makeBuf(mesh.verts.size() * 4, asInput);  std::memcpy(vbuf.map, mesh.verts.data(), mesh.verts.size() * 4);
   Buf ibuf = makeBuf(mesh.idx.size() * 4, asInput);    std::memcpy(ibuf.map, mesh.idx.data(), mesh.idx.size() * 4);
@@ -302,7 +325,7 @@ int main(int argc, char** argv) {
     VK(vkBeginCommandBuffer(cmd, &bgi));
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, nullptr);
-    PC pc{W, H, uint32_t(fr) + frameOffset, uint32_t(mode), 1, cands, reuse, photons};
+    PC pc{W, H, uint32_t(fr) + frameOffset, uint32_t(mode), 1, cands, reuse, photons, scene};
     if (mode == 5) pc.cands = 0;           // mode 5 only needs the primary-hit flag from pass 0
     auto runPass = [&](uint32_t passId) {
       pc.passId = passId;
