@@ -49,12 +49,13 @@ layout(push_constant) uniform PC {
   uint cands;    // candidates per pixel per frame
   uint reuse;    // bit 0: temporal reuse, bit 1: spatial reuse (pass 2 runs only if nonzero)
   uint photons;  // photons per pixel per frame (modes 5, 6)
+  uint scene;    // 0 = BK7 prism (default), 1 = diamond brilliant
 } pc;
 // Light-tracing splat accumulator: 3 fixed-point ints per pixel (integer atomics; float atomics are not portable).
 layout(set = 0, binding = 7, std430) buffer Splat { int splat[]; };
 
 const uint  MAT_DIFFUSE = 0u, MAT_EMISSIVE = 1u, MAT_GLASS = 2u;
-const int   MAX_DEPTH = 32;
+const int   MAX_DEPTH = 32;         // prism scene; see maxDepth() for the gem
 const float EPS = 1e-3;
 const float DIFFUSE_ALBEDO = 0.6;   // spectrally flat for now
 const float EMISSION = 12.0;        // luminance of the light (Y)
@@ -64,17 +65,28 @@ const float PI = 3.14159265358979;
 const vec3  LIGHT_MIN  = vec3(-1.5, 4.0, -1.5);
 const vec3  LIGHT_SIZE = vec3(3.0, 0.0, 3.0);
 const float LIGHT_AREA = 9.0;
-const int   CAUSTIC_MAX_GLASS = 8;   // glass interactions handled by the caustic channel
+const int   CAUSTIC_MAX_GLASS = 8;   // glass interactions handled by the caustic channel (prism); see causticMaxGlass()
 const float MCAP = 20.0;             // confidence cap for reused reservoirs
 const vec3  FLOOR_N = vec3(0.0, 1.0, 0.0);   // the only diffuse surface in the scene is the horizontal floor
 const vec3  PRISM_CENTER = vec3(0.0, 0.57735027, 0.0);   // bounding sphere of the prism (src/render.cpp buildScene)
 const float PRISM_R = 1.53;                                // slightly above the exact 1.5275
+const vec3  GEM_CENTER = vec3(0.0, 0.24882353, 0.0);     // bounding sphere of the diamond (vertex centroid; exact radius 0.9046)
+const float GEM_R = 0.92;
 const float SPLAT_SCALE = 1048576.0;                       // 2^20 fixed point
 
 vec4 lightRadiance(vec4 lambda) {
   return EMISSION * vec4(whiteLightSpectrum(lambda.x), whiteLightSpectrum(lambda.y),
                          whiteLightSpectrum(lambda.z), whiteLightSpectrum(lambda.w));
 }
+
+// ---- Scene-dependent parameters (scene 0 reproduces the original prism renderer exactly) -------------------
+// Diamond traps light by total internal reflection (critical angle 24 degrees): about 18% of rays that enter need more
+// than 8 glass interactions and 3.8% more than 32 (CPU probe), so the gem needs a deeper path limit and caustic cap.
+float glassIor(float lam) { return sellmeierIor(pc.scene == 1u ? GLASS_DIAMOND : GLASS_BK7, lam); }
+int   maxDepth()          { return pc.scene == 1u ? 128 : MAX_DEPTH; }
+int   causticMaxGlass()   { return pc.scene == 1u ? 48 : CAUSTIC_MAX_GLASS; }
+vec3  aimCenter()         { return pc.scene == 1u ? GEM_CENTER : PRISM_CENTER; }
+float aimRadius()         { return pc.scene == 1u ? GEM_R : PRISM_R; }
 
 // ---- RNG (PCG) --------------------------------------------------------------
 uint pcg(inout uint s) {
@@ -164,7 +176,8 @@ vec3 evalCaustic(vec3 x, vec3 n, uint seed) {
   vec3 o = x + n * EPS;
   float thr = DIFFUSE_ALBEDO;
   int glass = 0;
-  for (int i = 0; i <= CAUSTIC_MAX_GLASS + 1; ++i) {
+  int capG = causticMaxGlass();
+  for (int i = 0; i <= capG + 1; ++i) {
     Hit h = traceRay(o, d, 1e30);
     if (!h.hit) return vec3(0.0);
     uint m = primMat[h.prim];
@@ -174,11 +187,11 @@ vec3 evalCaustic(vec3 x, vec3 n, uint seed) {
       return xyzBar(lam) * (thr * EMISSION * whiteLightSpectrum(lam) / pdf);
     }
     if (m != MAT_GLASS) return vec3(0.0);                // left the glass onto the floor: base estimator
-    if (glass >= CAUSTIC_MAX_GLASS) return vec3(0.0);
+    if (glass >= capG) return vec3(0.0);
     ++glass;
     vec3 nf = front ? h.n : -h.n;
     vec3 p = o + d * h.t;
-    float nG = sellmeierIor(GLASS_BK7, lam);
+    float nG = glassIor(lam);
     float eta = front ? nG : 1.0 / nG;
     float F = fresnelDielectric(dot(-d, nf), eta);
     float uf = rnd(st);
@@ -214,10 +227,10 @@ vec3 splatXYZ(uint idx) {
 void emitPhoton(inout uint s, float apix, float ntot) {
   float ux = rnd(s), uz = rnd(s);
   vec3 l = vec3(LIGHT_MIN.x + LIGHT_SIZE.x * ux, LIGHT_MIN.y - 0.002, LIGHT_MIN.z + LIGHT_SIZE.z * uz);
-  vec3 axis = PRISM_CENTER - l;
+  vec3 axis = aimCenter() - l;
   float D = length(axis);
   axis /= D;
-  float ca = sqrt(max(0.0, 1.0 - (PRISM_R / D) * (PRISM_R / D)));
+  float ca = sqrt(max(0.0, 1.0 - (aimRadius() / D) * (aimRadius() / D)));
   float uc = rnd(s), up2 = rnd(s);
   float cosT = 1.0 - uc * (1.0 - ca), sinT = sqrt(max(0.0, 1.0 - cosT * cosT)), phi = 2.0 * PI * up2;
   vec3 t1 = normalize(abs(axis.x) > 0.9 ? cross(axis, vec3(0, 1, 0)) : cross(axis, vec3(1, 0, 0)));
@@ -236,18 +249,19 @@ void emitPhoton(inout uint s, float apix, float ntot) {
   int glass = 0;
   bool ok = false;
   vec3 land = vec3(0.0);
-  for (int i = 0; i <= CAUSTIC_MAX_GLASS + 1; ++i) {
+  int capG = causticMaxGlass();
+  for (int i = 0; i <= capG + 1; ++i) {
     Hit h = traceRay(o, d, 1e30);
     if (!h.hit) return;
     uint m = primMat[h.prim];
     if (m == MAT_DIFFUSE) { if (glass >= 1) { land = o + d * h.t; ok = true; } break; }   // direct floor hits are not caustics
     if (m != MAT_GLASS) return;                                                           // the light quad: photon lost
-    if (glass >= CAUSTIC_MAX_GLASS) return;
+    if (glass >= capG) return;
     ++glass;
     bool front = dot(d, h.n) < 0.0;
     vec3 nf = front ? h.n : -h.n;
     vec3 p = o + d * h.t;
-    float nG = sellmeierIor(GLASS_BK7, lam);
+    float nG = glassIor(lam);
     float eta = front ? nG : 1.0 / nG;
     float F = fresnelDielectric(dot(-d, nf), eta);
     float uf = rnd(s);
@@ -412,7 +426,9 @@ struct PathState {
 // Advances the path from s.depth. Returns true, without consuming anything, if splitting is requested and the
 // shared path (lane < 0) reaches its first glass vertex; the caller then runs one copy per wavelength from s.depth.
 bool advancePath(inout PathState s, inout uint seed, vec4 lambda, bool excludeCaustic, bool useNEE, bool split) {
-  for (int depth = s.depth; depth < MAX_DEPTH; ++depth) {
+  int maxD = maxDepth();
+  int capG = causticMaxGlass();
+  for (int depth = s.depth; depth < maxD; ++depth) {
     Hit h = traceRay(s.o, s.d, 1e30);
     if (!h.hit) {
       if (pc.mode == 0u) s.L += s.thr;   // furnace: environment radiance = 1 (flat spectrum)
@@ -425,7 +441,7 @@ bool advancePath(inout PathState s, inout uint seed, vec4 lambda, bool excludeCa
 
     if (m == MAT_EMISSIVE) {
       // Skip exactly the events evalCaustic() counts; the caustic channel adds them back.
-      bool inCausticChannel = excludeCaustic && s.chainFromPrimary && s.prevSpecular && s.glassCount >= 1 && s.glassCount <= CAUSTIC_MAX_GLASS;
+      bool inCausticChannel = excludeCaustic && s.chainFromPrimary && s.prevSpecular && s.glassCount >= 1 && s.glassCount <= capG;
       if (front && !inCausticChannel) {
         float w = 1.0;
         if (useNEE && !s.prevSpecular) {   // BSDF strategy of the diffuse-vertex MIS pair
@@ -471,7 +487,7 @@ bool advancePath(inout PathState s, inout uint seed, vec4 lambda, bool excludeCa
       }
       s.prevSpecular = true;
       ++s.glassCount;
-      float nG  = sellmeierIor(GLASS_BK7, lambda[s.lane]);
+      float nG  = glassIor(lambda[s.lane]);
       float eta = front ? nG : 1.0 / nG;
       float cosI = dot(-s.d, nf);
       float F = fresnelDielectric(cosI, eta);
