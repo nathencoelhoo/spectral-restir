@@ -20,6 +20,8 @@ cluster-robust standard error); use it for every reuse test.
 import math, os, struct, sys
 
 TILE = int(os.environ.get("REGION_TILE", "1"))
+SCENE = int(os.environ.get("REGION_SCENE", "0"))     # 0 = prism, 1 = diamond gem (must match the render's scene)
+OBJ = "gem_bbox" if SCENE == 1 else "prism_bbox"
 
 EYE, TARGET = (0.0, 2.2, 7.5), (0.0, 0.9, 0.0)
 TAN_HALF = math.tan(math.radians(40.0) * 0.5)
@@ -41,9 +43,22 @@ def ray_dir(px, py, W, H):
     u = ((px + 0.5) / W) * 2 - 1; v = ((py + 0.5) / H) * 2 - 1
     return norm(tuple(FWD[i] + RIGHT[i] * (u * TAN_HALF * W / H) - UP[i] * (v * TAN_HALF) for i in range(3)))
 
+def gem_vertices():
+    """Simplified brilliant, mirrors buildGem() in src/render.cpp and experiments/gem_toy.cpp."""
+    rg, rt, hc, hp, gap = 0.9, 0.51, 0.29, 0.77, 0.05
+    pts = []
+    for k in range(8):
+        a = math.pi / 4 * k
+        pts.append((rt * math.cos(a), gap, rt * math.sin(a)))
+    for k in range(8):
+        b = math.pi / 4 * k + math.pi / 8
+        pts.append((rg * math.cos(b), gap + hc, rg * math.sin(b)))
+    pts.append((0.0, gap + hc + hp, 0.0))
+    return pts
+
 def build_masks(W, H):
     s3 = math.sqrt(3.0)
-    pts = [(x, y, z) for (x, y) in ((-1, 0), (1, 0), (0, s3)) for z in (-1, 1)]
+    pts = gem_vertices() if SCENE == 1 else [(x, y, z) for (x, y) in ((-1, 0), (1, 0), (0, s3)) for z in (-1, 1)]
     pp = [project(p, W, H) for p in pts]
     x0, x1 = min(p[0] for p in pp), max(p[0] for p in pp)
     y0, y1 = min(p[1] for p in pp), max(p[1] for p in pp)
@@ -51,7 +66,7 @@ def build_masks(W, H):
     for y in range(H):
         for x in range(W):
             if x0 <= x + 0.5 <= x1 and y0 <= y + 0.5 <= y1:
-                labels.append("prism_bbox"); continue
+                labels.append(OBJ); continue
             d = ray_dir(x, y, W, H)
             if d[1] < 0:
                 t = -EYE[1] / d[1]; hx = EYE[0] + t * d[0]; hz = EYE[2] + t * d[2]
@@ -99,7 +114,7 @@ def main():
     assert (w, h) == (w2, h2) == (w3, h3), "size mismatch"
     labels = build_masks(w, h)
     rows, fail = [], False
-    for name in ("prism_bbox", "floor_near", "floor_far"):
+    for name in (OBJ, "floor_near", "floor_far"):
         idx = [i for i, l in enumerate(labels) if l == name]
         if len(idx) < 50: continue
         ref = [(A[i] + B[i]) / 2 for i in idx]; mref = sum(ref) / len(ref)
