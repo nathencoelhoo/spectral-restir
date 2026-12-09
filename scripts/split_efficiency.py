@@ -31,7 +31,7 @@ def read_rgb(path):
     return img
 
 labels = rb.build_masks(W, H)
-regions = {n: [i for i, l in enumerate(labels) if l == n] for n in ("prism_bbox", "floor_near", "floor_far")}
+regions = {n: [i for i, l in enumerate(labels) if l == n] for n in (rb.OBJ, "floor_near", "floor_far")}
 ref = read_rgb("ref.pfm")
 
 def rmse(img, idx):
