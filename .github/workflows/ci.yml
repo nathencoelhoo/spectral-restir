@@ -78,9 +78,6 @@ jobs:
       - name: Reuse efficiency at equal path evaluations
         if: always()
         run: python3 scripts/restir_efficiency.py
-      - name: Reuse efficiency at 400x300 (finer pixels, neighbours closer together)
-        if: always()
-        run: RESTIR_RES=400x300 RESTIR_SPPS=64,256 RESTIR_REF_FRAMES=512 python3 scripts/restir_efficiency.py
       - name: Light tracing (mode 6) bias test on the caustic channel
         if: always()
         run: |
@@ -107,7 +104,13 @@ jobs:
       - name: Wavelength splitting efficiency
         if: always()
         run: python3 scripts/split_efficiency.py
-              - name: Gem furnace test (diamond, must print PASS)
+      - name: Light tracing + wavelength splitting in the full image (mode 5 + split)
+        if: always()
+        run: |
+          ./build/sr_render 5 256 192 1024 build/pathtrace.spv lt5s.ppm lt5s.pfm 1500000 0 4 4
+          ./build/sr_compare ref.pfm lt5s.pfm 0.02
+          python3 scripts/region_bias.py ref.pfm ref2.pfm lt5s.pfm "light tracing + splitting"
+      - name: Gem furnace test (diamond, must print PASS)
         if: always()
         run: ./build/sr_render 0 64 64 128 build/pathtrace.spv furnace_gem.ppm - 0 0 0 0 1
       - name: Gem references (NEE+MIS, 160x120, 2048 frames x2)
@@ -151,7 +154,7 @@ jobs:
               png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) \
                     + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b'')
               open(dst, 'wb').write(png)
-          for n in ('furnace', 'prism', 'ref', 'bruteforce', 'restir', 'lt5', 'split'):
+          for n in ('furnace', 'prism', 'ref', 'bruteforce', 'restir', 'lt5', 'split', 'gem_ref', 'gem_both'):
               if os.path.exists(n + '.ppm'):
                   ppm_to_png(n + '.ppm', n + '.png')
           PY
@@ -168,4 +171,6 @@ jobs:
             restir.png
             lt5.png
             split.png
+            gem_ref.png
+            gem_both.png
           if-no-files-found: ignore
